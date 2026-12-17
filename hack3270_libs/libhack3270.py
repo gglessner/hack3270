@@ -169,7 +169,8 @@ class hack3270:
                  project_name = "pentest", 
                  loglevel=logging.WARNING,
                  tls_enabled = False,
-                 logfile=None):
+                 logfile=None,
+                 allow_broken_tls=False):
         
 
         # Passed Variable for Init
@@ -179,6 +180,7 @@ class hack3270:
         self.proxy_ip = proxy_ip
         self.proxy_port = proxy_port
         self.tls_enabled = tls_enabled
+        self.allow_broken_tls = allow_broken_tls
         self.offline_mode = offline_mode
 
         # Internal Vars
@@ -273,6 +275,7 @@ class hack3270:
             listen_addr=(self.proxy_ip, self.proxy_port),
             target_addr=(self.server_ip or "", self.server_port or 0),
             use_tls=bool(self.tls_enabled),
+            allow_broken_tls=self.allow_broken_tls,
         )
         # Observer: stash last server bytes for hack_toggled resend
         # and gui.py direct reads. Also drives refresh_aids() — legacy

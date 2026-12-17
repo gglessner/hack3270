@@ -31,6 +31,7 @@ def main():
     arg_parser.add_argument('-p', '--proxy_port', help='Local TN3270 proxy port (default: %(default)s)', default=3271)
     arg_parser.add_argument('--proxy_ip', help="Local TN3270 proxy IP (default: %(default)s)", default="127.0.0.1")
     arg_parser.add_argument('-t', '--tls', help="Enable TLS encryption for server connection (default: %(default)s)", action="store_true", default=False)
+    arg_parser.add_argument('--allow-broken-tls', help="Allow TLS 1.0 and legacy ciphers for TLS connections (default: %(default)s)", action="store_true", default=False)
     arg_parser.add_argument('-o', '--offline', help="Offline log analysis mode (default: %(default)s)", action="store_true", default=False)
     arg_parser.add_argument('-d', '--debug', help="Print debugging statements (default: %(default)s)", action="store_const", dest="loglevel", const=logging.DEBUG, default=logging.WARNING)
     arg_parser.add_argument("IP", nargs='?', help="TN3270 server IP address")
@@ -51,6 +52,7 @@ def main():
                  project_name = args.name, 
                  loglevel=args.loglevel,
                  tls_enabled = args.tls,
+                 allow_broken_tls = args.allow_broken_tls,
                  logfile=None
     )
 

@@ -54,12 +54,14 @@ class ProxyDaemon:
     def __init__(self, protocol: Protocol, storage: Storage,
                  listen_addr: tuple[str, int],
                  target_addr: tuple[str, int],
-                 use_tls: bool = False):
+                 use_tls: bool = False,
+                 allow_broken_tls: bool = False):
         self.protocol = protocol
         self.storage = storage
         self.listen_addr = listen_addr
         self.target_addr = target_addr
         self.use_tls = use_tls
+        self.allow_broken_tls = allow_broken_tls
 
         self.mutate_opts = MutateOpts()
         self.negotiate_opts = NegotiateOpts()
@@ -92,6 +94,9 @@ class ProxyDaemon:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         if self.use_tls:
             ctx = ssl._create_unverified_context()
+            if self.allow_broken_tls:
+                ctx.minimum_version = ssl.TLSVersion.TLSv1
+                ctx.set_ciphers("DEFAULT@SECLEVEL=0")
             sock = ctx.wrap_socket(sock, server_hostname=self.target_addr[0])
         sock.connect(self.target_addr)
         self.server = sock

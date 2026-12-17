@@ -208,6 +208,7 @@ options:
                         Local TN3270 proxy port (default: 3271)
   --proxy_ip PROXY_IP   Local TN3270 proxy IP (default: 127.0.0.1)
   -t, --tls             Enable TLS encryption for server connection
+  --allow-broken-tls      Allow TLS 1.0 and legacy ciphers for TLS connections
   -o, --offline         Offline log analysis mode
   -d, --debug           Enable debug logging
 ```
@@ -251,6 +252,7 @@ python hack3270.py -n myproject -o
 | `-p, --proxy_port` | Local port for the TN3270 proxy (default: 3271). Traffic on this port is unencrypted. |
 | `--proxy_ip` | Local IP to bind the proxy (default: 127.0.0.1). Use `0.0.0.0` to allow remote connections. |
 | `-t, --tls` | Enable TLS for the connection to the mainframe. |
+| `--allow-broken-tls` | Allow TLS 1.0 and legacy ciphers for TLS connections. Use with `-t` for older mainframes; disabled by default. |
 | `-o, --offline` | Replay mode - review logged sessions without connecting to the mainframe. |
 | `-d, --debug` | Enable verbose debug output to console. |
 
