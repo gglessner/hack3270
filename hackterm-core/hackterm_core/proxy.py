@@ -33,6 +33,46 @@ from typing import Callable, Optional
 
 from hackterm_core.protocol import Protocol, MutateOpts, NegotiateOpts
 from hackterm_core.storage import Storage
+from hackterm_core.starttls import StartTLSMitm
+
+IAC, SB, SE = 0xFF, 0xFA, 0xF0
+TELOPT_TTYPE, TELOPT_TN3270E = 0x18, 0x28
+
+
+def looks_like_tls(data: bytes) -> bool:
+    """TLS record header: content type 20-23, version major 3."""
+    return (len(data) >= 3 and 0x14 <= data[0] <= 0x17
+            and data[1] == 0x03 and data[2] <= 0x04)
+
+
+def sniff_terminal_type(data: bytes) -> Optional[str]:
+    """Pull the terminal type out of negotiation bytes, if present.
+      TTYPE IS:              IAC SB 18 00 <name> IAC SE
+      TN3270E DEVICE-TYPE:   IAC SB 28 02 (07 REQUEST | 04 IS) <name> [01 <lu>] IAC SE
+    Returns the last one found."""
+    found = None
+    i = 0
+    while True:
+        i = data.find(bytes([IAC, SB]), i)
+        if i == -1 or i + 3 >= len(data):
+            return found
+        end = data.find(bytes([IAC, SE]), i)
+        if end == -1:
+            return found
+        body = data[i + 2:end]
+        name = b""
+        if len(body) >= 2 and body[0] == TELOPT_TTYPE and body[1] == 0x00:
+            name = body[2:]
+        elif (len(body) >= 3 and body[0] == TELOPT_TN3270E and body[1] == 0x02
+              and body[2] in (0x04, 0x07)):
+            name = body[3:].split(b"\x01", 1)[0]
+        if name:
+            try:
+                found = name.decode("ascii")
+            except UnicodeDecodeError:
+                pass
+        i = end + 2
+
 
 BUFFER_SIZE = 16384  # legacy was 10000; bump slightly but keep modest
 Observer = Callable[[bytes, str], None]
@@ -55,19 +95,36 @@ class ProxyDaemon:
                  listen_addr: tuple[str, int],
                  target_addr: tuple[str, int],
                  use_tls: bool = False,
-                 allow_broken_tls: bool = False):
+                 allow_broken_tls: bool = False,
+                 starttls: bool = False,
+                 client_cert: Optional[str] = None,
+                 client_key: Optional[str] = None):
+        if use_tls and starttls:
+            raise ValueError("use_tls (implicit TLS) and starttls are mutually exclusive")
         self.protocol = protocol
         self.storage = storage
         self.listen_addr = listen_addr
         self.target_addr = target_addr
         self.use_tls = use_tls
         self.allow_broken_tls = allow_broken_tls
+        self.starttls = starttls
+        self.client_cert = client_cert
+        self.client_key = client_key
+        # Terminates Telnet START_TLS (opt 46) at the proxy so the client
+        # leg stays plaintext. See starttls.py.
+        self._starttls: Optional[StartTLSMitm] = (
+            StartTLSMitm(allow_broken_tls=allow_broken_tls,
+                         certfile=client_cert, keyfile=client_key)
+            if starttls else None)
 
         self.mutate_opts = MutateOpts()
         self.negotiate_opts = NegotiateOpts()
         self.handshake_complete = False
 
         self._observers: list[Observer] = []
+        self._ttype_listeners: list[Callable[[str], None]] = []
+        self.terminal_type: Optional[str] = None
+        self._tls_warned = False
         self._client_intercept: Optional[ClientIntercept] = None
 
         self._listener: Optional[socket.socket] = None
@@ -94,6 +151,8 @@ class ProxyDaemon:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         if self.use_tls:
             ctx = ssl._create_unverified_context()
+            if self.client_cert:
+                ctx.load_cert_chain(self.client_cert, self.client_key)
             if self.allow_broken_tls:
                 ctx.minimum_version = ssl.TLSVersion.TLSv1
                 ctx.set_ciphers("DEFAULT@SECLEVEL=0")
@@ -122,6 +181,47 @@ class ProxyDaemon:
         state-machine recorder.
         """
         self._observers.append(fn)
+
+    def add_terminal_type_listener(self, fn: Callable[[str], None]) -> None:
+        """fn(terminal_type) is called whenever the negotiated terminal type
+        is seen (TTYPE IS / TN3270E DEVICE-TYPE). Lets parsers learn the
+        alternate screen size (e.g. IBM-3278-4-E -> 43x80)."""
+        self._ttype_listeners.append(fn)
+        if self.terminal_type:
+            fn(self.terminal_type)
+
+    def _notify(self, data: bytes, direction: str) -> None:
+        """Run observers; one broken observer must not kill the proxy."""
+        for obs in list(self._observers):
+            try:
+                obs(data, direction)
+            except Exception:
+                self._log.exception("observer %r failed on %s data (%d bytes)",
+                                    getattr(obs, "__qualname__", obs), direction, len(data))
+
+    def _negotiation_checks(self, data: bytes, direction: str) -> bool:
+        """Sniff terminal type; flag TLS tunnelled through the proxy.
+        Returns True if data is a TLS record."""
+        tt = sniff_terminal_type(data)
+        if tt and tt != self.terminal_type:
+            self.terminal_type = tt
+            self._log.info("terminal type: %s", tt)
+            for fn in self._ttype_listeners:
+                try:
+                    fn(tt)
+                except Exception:
+                    self._log.exception("terminal-type listener failed")
+        if looks_like_tls(data):
+            if not self._tls_warned:
+                self._tls_warned = True
+                self._log.warning(
+                    "TLS record seen %s during telnet negotiation: the emulator is "
+                    "tunnelling TLS through the proxy, so nothing can be parsed or "
+                    "mutated. Use -s (host does Telnet START_TLS) or -t (implicit "
+                    "TLS port), and connect the emulator WITHOUT TLS (no 'L:').",
+                    direction)
+            return True
+        return False
 
     def remove_observer(self, fn: Observer) -> None:
         """Unregister a callback. Safe to call even if fn was never added
@@ -172,9 +272,21 @@ class ProxyDaemon:
         if self.server in rlist:
             self._handle_server()
 
+    @staticmethod
+    def _recv(sock) -> bytes:
+        """recv() that also drains plaintext buffered inside an SSLSocket.
+        select() only watches the raw fd, so a second TLS record decrypted
+        into the SSL buffer would otherwise sit there until more bytes
+        arrive on the wire."""
+        data = sock.recv(BUFFER_SIZE)
+        if data and isinstance(sock, ssl.SSLSocket):
+            while sock.pending():
+                data += sock.recv(sock.pending())
+        return data
+
     def _handle_client(self) -> None:
         try:
-            data = self.client.recv(BUFFER_SIZE)
+            data = self._recv(self.client)
         except (ConnectionResetError, OSError):
             # Abrupt close (RST) raises instead of returning b"". Treat same.
             data = b""
@@ -191,6 +303,11 @@ class ProxyDaemon:
             return
 
         if not self.handshake_complete:
+            if self._starttls:
+                data = self._starttls.filter_c2s(data)
+                if not data:
+                    return
+            self._negotiation_checks(data, "c2s")
             data = self.protocol.negotiate_hook(data, "c2s", self.negotiate_opts)
             self.storage.log("C", "", data)
             self.server.send(data)
@@ -205,14 +322,13 @@ class ProxyDaemon:
                 return
             data = modified
 
-        for obs in self._observers:
-            obs(data, "c2s")
+        self._notify(data, "c2s")
         self.storage.log("C", "", data)
         self.server.send(data)
 
     def _handle_server(self) -> None:
         try:
-            data = self.server.recv(BUFFER_SIZE)
+            data = self._recv(self.server)
         except (ConnectionResetError, OSError):
             data = b""
         if not data:
@@ -225,9 +341,16 @@ class ProxyDaemon:
             return
 
         if not self.handshake_complete:
+            if self._starttls:
+                data = self._starttls_s2c(data)
+                if not data:
+                    return
+            is_tls = self._negotiation_checks(data, "s2c")
             data = self.protocol.negotiate_hook(data, "s2c", self.negotiate_opts)
             self.storage.log("S", "", data)
-            if self.protocol.detect(data):
+            # A tunnelled TLS record is not 3270 data: stay in pass-through
+            # so parsers/observers never chew on ciphertext.
+            if not is_tls and self.protocol.detect(data):
                 self.handshake_complete = True
                 self._log.debug("handshake complete")
             self.client.send(data)
@@ -235,8 +358,29 @@ class ProxyDaemon:
 
         # Log ORIGINAL bytes before mutation — replay must be faithful
         self.storage.log("S", "", data)
-        for obs in self._observers:
-            obs(data, "s2c")
+        self._notify(data, "s2c")
 
         mutated = self.protocol.mutate(data, self.mutate_opts)
         self.client.send(mutated)
+
+    def _starttls_s2c(self, data: bytes) -> bytes:
+        """Run server negotiation bytes through the START_TLS terminator.
+        Answers the server, upgrades the server socket when the host says
+        FOLLOWS, and returns only what the client should see."""
+        data, to_server, upgrade = self._starttls.filter_s2c(data)
+        if to_server:
+            self.storage.log("C", "starttls (proxy-generated)", to_server)
+            self.server.send(to_server)
+        if upgrade:
+            try:
+                self.server = self._starttls.upgrade(
+                    self.server, server_hostname=self.target_addr[0])
+            except (ssl.SSLError, OSError) as e:
+                self._log.error("START_TLS handshake with server failed: %s", e)
+                try:
+                    self.server.close()
+                except OSError:
+                    pass
+                self.server = None
+                return b""
+        return data

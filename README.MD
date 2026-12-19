@@ -209,6 +209,11 @@ options:
   --proxy_ip PROXY_IP   Local TN3270 proxy IP (default: 127.0.0.1)
   -t, --tls             Enable TLS encryption for server connection
   --allow-broken-tls      Allow TLS 1.0 and legacy ciphers for TLS connections
+  -s, --starttls        Terminate Telnet START_TLS at the proxy (client leg plaintext)
+  --client-cert CLIENT_CERT
+                        PEM client certificate for TLS/START_TLS client auth
+  --client-key CLIENT_KEY
+                        PEM private key for --client-cert
   -o, --offline         Offline log analysis mode
   -d, --debug           Enable debug logging
 ```
@@ -221,6 +226,9 @@ python hack3270.py 10.10.10.10 3270
 
 # Named project with TLS
 python hack3270.py -n prod_test -t 10.10.10.10 992
+
+# Host that upgrades via Telnet START_TLS (negotiated TLS)
+python hack3270.py -n prod_test -s 10.10.10.10 1023
 
 # Expose proxy on all interfaces (for remote testing)
 python hack3270.py --proxy_ip 0.0.0.0 -p 31337 10.10.10.10 3270
@@ -252,7 +260,9 @@ python hack3270.py -n myproject -o
 | `-p, --proxy_port` | Local port for the TN3270 proxy (default: 3271). Traffic on this port is unencrypted. |
 | `--proxy_ip` | Local IP to bind the proxy (default: 127.0.0.1). Use `0.0.0.0` to allow remote connections. |
 | `-t, --tls` | Enable TLS for the connection to the mainframe. |
-| `--allow-broken-tls` | Allow TLS 1.0 and legacy ciphers for TLS connections. Use with `-t` for older mainframes; disabled by default. |
+| `--allow-broken-tls` | Allow TLS 1.0 and legacy ciphers for TLS connections. Use with `-t` or `-s` for older mainframes; disabled by default. |
+| `-s, --starttls` | For hosts that start in plaintext and upgrade via Telnet START_TLS (option 46). The proxy answers the START_TLS negotiation and runs TLS to the host itself, so the emulator leg stays plaintext and hack fields / screen parsing see real 3270 data. Without it, the emulator tunnels TLS through the proxy and any mutation breaks the TLS record MAC (`decryption failed or bad record mac`). Mutually exclusive with `-t`. |
+| `--client-cert`, `--client-key` | PEM client certificate/key for hosts that require TLS client authentication (`-t` or `-s`). |
 | `-o, --offline` | Replay mode - review logged sessions without connecting to the mainframe. |
 | `-d, --debug` | Enable verbose debug output to console. |
 

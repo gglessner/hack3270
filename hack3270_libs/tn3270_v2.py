@@ -44,6 +44,20 @@ CMD_READ_MOD     = 0xF6   # also 0x06
 
 # Commands that are followed by a WCC byte
 _HAS_WCC = {0xF1, 0x01, 0xF5, 0x05, 0x7E, 0x0D}
+_CMD_EW = {0xF5, 0x05}    # Erase/Write           -> default 24x80
+_CMD_EWA = {0x7E, 0x0D}   # Erase/Write Alternate -> model's alternate size
+
+# Alternate screen size per 3278/3279 model (default is always 24x80).
+MODEL_DIMS = {"2": (24, 80), "3": (32, 80), "4": (43, 80), "5": (27, 132)}
+
+
+def model_dims(terminal_type: str) -> tuple[int, int]:
+    """'IBM-3278-4-E' / 'IBM-3279-5' / 'IBM-DYNAMIC' -> (rows, cols).
+    Unknown types fall back to 24x80."""
+    parts = (terminal_type or "").upper().split("-")
+    if len(parts) >= 3 and parts[1] in ("3278", "3279"):
+        return MODEL_DIMS.get(parts[2], (24, 80))
+    return (24, 80)
 # Commands that erase the screen first
 _ERASES = {0xF5, 0x05, 0x7E, 0x0D}
 
@@ -189,6 +203,7 @@ class _ParseState:
     def put_char(self, ebcdic_byte: int, codec: EbcdicCodec, render: bool = True):
         """Write one char into the grid at current addr, advance, accumulate."""
         if render:
+            self.addr %= self.screen_size    # never trust an address from the wire
             r, c = addr_to_rowcol(self.addr, self.cols)
             ch = codec.to_ascii(bytes([ebcdic_byte]))
             # to_ascii returns '[0xNN]' for control bytes — show as space on screen
@@ -332,8 +347,24 @@ class TN3270(Protocol):
         self.codec = EbcdicCodec(codepage)
         self.is_tn3270e = False    # set by parse() when header seen
         self.last_seq = 0          # TN3270E sequence number for replies
-        self.rows = 24
-        self.cols = 80
+        self.rows = 24             # CURRENT screen size (persists across
+        self.cols = 80             # parse() calls; set by EW / EWA)
+        self.alt_rows = 24         # alternate size from the negotiated
+        self.alt_cols = 80         # terminal type (set_terminal_type)
+        self.terminal_type = None
+
+    def set_terminal_type(self, terminal_type: str) -> None:
+        """Called by the proxy when it sniffs TTYPE IS / DEVICE-TYPE from
+        the negotiation. Sets the alternate (EWA) screen size."""
+        self.terminal_type = terminal_type
+        self.alt_rows, self.alt_cols = model_dims(terminal_type)
+
+    def _apply_write_size(self, cmd: int) -> None:
+        if cmd in _CMD_EW:
+            self.rows, self.cols = 24, 80
+        elif cmd in _CMD_EWA:
+            self.rows, self.cols = self.alt_rows, self.alt_cols
+        # plain Write keeps whatever size is current
 
     # --- Telnet negotiation layer ----------------------------------------
 
@@ -368,6 +399,8 @@ class TN3270(Protocol):
             self.last_seq = (original[3] << 8) | original[4]
         data = _unescape_iac(data)
 
+        if data:
+            self._apply_write_size(data[0])
         st = _ParseState(rows=self.rows, cols=self.cols)
 
         if not data:
@@ -397,7 +430,7 @@ class TN3270(Protocol):
 
             if b == ORD_SBA:
                 if i + 2 < n:
-                    st.addr = decode_addr(data[i+1], data[i+2])
+                    st.addr = decode_addr(data[i+1], data[i+2]) % st.screen_size
                     i += 3
                 else:
                     break
@@ -451,7 +484,7 @@ class TN3270(Protocol):
                 # Repeat to Address: 2 addr bytes + 1 char.
                 # Fill from current addr to target with that char.
                 if i + 3 < n:
-                    target = decode_addr(data[i+1], data[i+2])
+                    target = decode_addr(data[i+1], data[i+2]) % st.screen_size
                     fill = data[i+3]
                     hide = (st.cur_field_attr & ATTR_DISPLAY) == ATTR_NONDISPLAY
                     # Wraparound-safe fill

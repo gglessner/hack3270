@@ -170,7 +170,10 @@ class hack3270:
                  loglevel=logging.WARNING,
                  tls_enabled = False,
                  logfile=None,
-                 allow_broken_tls=False):
+                 allow_broken_tls=False,
+                 starttls=False,
+                 client_cert=None,
+                 client_key=None):
         
 
         # Passed Variable for Init
@@ -181,6 +184,9 @@ class hack3270:
         self.proxy_port = proxy_port
         self.tls_enabled = tls_enabled
         self.allow_broken_tls = allow_broken_tls
+        self.starttls = starttls
+        self.client_cert = client_cert
+        self.client_key = client_key
         self.offline_mode = offline_mode
 
         # Internal Vars
@@ -276,6 +282,9 @@ class hack3270:
             target_addr=(self.server_ip or "", self.server_port or 0),
             use_tls=bool(self.tls_enabled),
             allow_broken_tls=self.allow_broken_tls,
+            starttls=bool(self.starttls),
+            client_cert=self.client_cert,
+            client_key=self.client_key,
         )
         # Observer: stash last server bytes for hack_toggled resend
         # and gui.py direct reads. Also drives refresh_aids() — legacy
@@ -300,6 +309,9 @@ class hack3270:
         )
         self.indfile.protocol = self._proto_v2
         self.esm.attach(self._daemon)
+        # Learn the alternate screen size (model 3/4/5) from negotiation so
+        # the v2 parser builds the right grid for Erase/Write Alternate.
+        self._daemon.add_terminal_type_listener(self._proto_v2.set_terminal_type)
         self.lu_spoofer.attach(self._daemon)
         self.qr_liar.attach(self._daemon)
         self.indfile.attach(self._daemon)
